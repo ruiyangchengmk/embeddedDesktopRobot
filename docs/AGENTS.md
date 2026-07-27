@@ -13,17 +13,18 @@
 - `servo/rgb/lvgl/hcsr04/audio` 各自消费
 - `SG90 + WS2812 + GC9A01 + HC-SR04 + I2S audio` 独立响应
 
-网络层代码保留在仓库中，但当前默认固件不启用。
+默认固件不自动联网。可选的 `minimax_gateway_client` 通过腾讯云安全网关调用
+MiniMax；部署文件位于 `cloud/minimax-gateway/`。
 
 ---
 
 ## 2. 硬件平台
 
-- **主控**：ESP32-S3-DevKitC-1 (rev v0.2, 8MB PSRAM)
+- **主控**：ESP32-S3-DevKitC-1 N16R8（16MB Flash、8MB Octal PSRAM）
 - **框架**：ESP-IDF v6.0
-- **串口**：`/dev/ttyACM0`
+- **串口**：`flash.sh` 自动检测，或通过 `ESP_PORT` 指定
 - **烧录方式**：在项目根目录运行 `./flash.sh`
-- **ESP-IDF 本地路径**：`/home/mikurubeam/.espressif/v6.0/esp-idf`
+- **ESP-IDF 环境**：使用已导出的 `IDF_PATH` / `idf.py`，无固定用户路径
 
 ---
 
@@ -42,7 +43,7 @@
 | GC9A01 SPI | CLK | **GPIO12** | SPI 时钟 |
 | WS2812 RGB | DIN | **GPIO48** | 板载 |
 | HC-SR04 超声波 | Trig (发送) | **GPIO8** | |
-| HC-SR04 超声波 | Echo (接收) | **GPIO9** | |
+| HC-SR04 超声波 | Echo (接收) | **GPIO9** | 必须先把 5V Echo 降到 3.3V |
 | I2S 音频 | BCLK | **GPIO13** | 功放模块位时钟 |
 | I2S 音频 | LRCLK / WS | **GPIO14** | 字选择时钟 |
 | I2S 音频 | SDA / DOUT | **GPIO15** | ESP32-S3 输出到功放 |
@@ -54,12 +55,12 @@
 ## 4. 项目结构与关键文件
 
 ```
-/home/mikurubeam/Desktop/espattack/
+embeddedDesktopRobot/
 ├── CMakeLists.txt
 ├── sdkconfig
 ├── flash.sh                    # 编译烧录脚本
-├── gen_config.py               # 配置生成器：control/*.json → main/app_config.h
-├── components/esp-mqtt/        # 官方 MQTT 库（当前未编译进固件）
+├── gen_config.py               # 配置生成器：control/*.json → build/.../app_config.h
+├── cloud/minimax-gateway/      # 腾讯云网关、Docker Compose、策略测试
 ├── control/                    # 用户可编辑的配置（JSON）
 │   ├── servo.json     # 舵机角度映射
 │   ├── rgb.json       # 颜色 keyframe
@@ -71,16 +72,18 @@
 │   ├── DEBUG_LOG.md            # 根因分析手册
 │   └── AGENTS.md               # 本文件
 └── main/
-    ├── app_config.h           # 自动生成（由 gen_config.py 产出，勿手动修改）
     ├── main.c                  # 应用层：事件总线 + 消费者任务
     ├── event_broker.c/.h       # 本地事件总线（广播-订阅）
+    ├── net/net_wifi.h/.c              # 运行时凭据 Wi-Fi STA
+    ├── net/net_time_sync.h/.c         # SNTP 校时
+    ├── net/minimax_gateway_client.h/.c # HTTPS/HMAC 设备客户端
     └── hal/
         ├── hal_common.h        # 通用类型（颜色、错误码）
         ├── hal_servo.h/.c      # SG90 舵机，GPIO4，LEDC 50Hz
         ├── hal_rgb.h/.c        # WS2812，GPIO48，RMT 驱动
         ├── hal_ec11.h/.c       # EC11 编码器，GPIO5/6/7，轮询+ISR
         ├── hal_gc9a01.h/.c     # GC9A01 1.28" 圆形 SPI LCD，直接 SPI
-        ├── hal_hcsr04.h/.c     # HC-SR04 超声波，GPIO8/9，busy-wait 定时
+        ├── hal_hcsr04.h/.c     # HC-SR04，GPIO8/9，中断捕获 Echo
         ├── hal_audio_out.h/.c  # I2S 音频输出，GPIO13/14/15（GPIO17 可选）
         └── hal_buzzer.h/.c     # 蜂鸣器（代码保留，默认未接入主流程）
 ```
@@ -93,10 +96,10 @@
 
 **构建流程**：
 ```
-control/*.json  →  gen_config.py  →  main/app_config.h  →  main.c 编译
+control/*.json  →  gen_config.py  →  构建目录/app_config.h + 资源清单  →  编译
 ```
 
-每次 `./flash.sh` 会自动先跑 `gen_config.py`，所以只需改 JSON 文件后执行 `./flash.sh` 即可。
+CMake 在配置阶段自动运行生成器；直接 `idf.py build` 也不会遗漏更新。
 
 ### 4.1.1 servo.json — 舵机角度映射
 
@@ -160,7 +163,7 @@ control/*.json  →  gen_config.py  →  main/app_config.h  →  main.c 编译
 
 ## 5. 当前状态与最近改动
 
-### 当前稳定架构（2026-05-08）
+### 当前稳定架构（2026-07-26）
 
 EC11 作为唯一输入源，通过 `event_broker` 发布事件；`consumer_task` 将事件转换为各消费者需要的控制消息后广播到 4 个**私有队列**，各任务独立运行互不阻塞：
 
@@ -172,7 +175,7 @@ ec11_reader (优先级 12) ──发布──→ event_broker ──→ consumer
                           ├─→ s_lvgl_queue   → lvgl_task (5)   → EC11 按键切换图片
                           └─→ s_audio_queue  → audio_task (7)  → 播报固定距离过近告警
 
-hcsr04_task (core 1, 优先级 10) ──→ event_broker(EVENT_TYPE_HCSR04_DISTANCE) ──→ s_hcsr04_queue ──→ lvgl_task → 距离标签
+hcsr04_task (core 1, 优先级 4) ──→ event_broker(EVENT_TYPE_HCSR04_DISTANCE) ──→ s_hcsr04_queue ──→ lvgl_task → 距离标签
 ```
 
 ### 已验证功能
@@ -185,7 +188,7 @@ hcsr04_task (core 1, 优先级 10) ──→ event_broker(EVENT_TYPE_HCSR04_DIST
 
 ### EC11 架构说明
 - **旋转检测**：`ec11_reader_task` 以 `2ms` 周期轮询 CLK/DT 电平，通过 `CLK` 下降沿判断方向和步进。完全在任务上下文执行，无需担心 ISR 阻塞问题。
-- **按键检测**：SW 使用 GPIO 下降沿中断 + 200ms 消抖，ISR 内直接调用 `event_broker_broadcast`，不调用任何阻塞 API。
+- **按键检测**：SW 使用 GPIO 下降沿中断 + 200ms 消抖，ISR 内调用 `event_broker_publish_from_isr()`，不调用任何阻塞 API。
 - **`consumer_task`**（优先级 18）订阅事件总线，收到事件后立即计算 servo_target 和 RGB 颜色；当 HC-SR04 距离低于 10cm 且未锁存、音频未播放、冷却时间已到时，向 `s_audio_queue` 投递一次固定告警请求。
 
 ### 最近修改记录
@@ -195,10 +198,10 @@ hcsr04_task (core 1, 优先级 10) ──→ event_broker(EVENT_TYPE_HCSR04_DIST
 4. **舵机队列优化**：`s_servo_queue` 改为单槽覆盖队列，任务只保留最新目标值。
 5. **舵机平滑优化**：由固定 `1°/10ms` 改为按误差自适应步进。
 6. **RGB/显示队列优化**：`s_rgb_queue`、`s_lvgl_queue` 都改为覆盖队列，颜色和按键显示行为都只保留最新目标。
-7. **事件丢弃可观测**：`event_broker` 为 broker 主队列和订阅队列的满队场景补充告警日志。
+7. **事件丢弃可观测**：`event_broker` 对订阅队列满队做节流告警；已删除无人消费、会永久写满的 broker 主队列。
 8. **GC9A01 启动修复**：默认关闭启动期 `spi_test`，避免 bring-up 测试影响正式显示任务。
-9. **HC-SR04 超声波测距集成**（2026-05-08）：`hal_hcsr04.h/.c`，Trig=GPIO8/Echo=GPIO9，busy-wait 精确定时；`hcsr04_task` 运行于 **core 1**（避免 SPI 总线争抢导致任务饿死）；`EVENT_TYPE_HCSR04_DISTANCE` 通过 event_broker 广播；距离标签显示于 GC9A01 屏幕顶部中央（青色 + 黑底）。
-10. **接口自洽修复**（2026-05-08）：`hal_ec11_get_queue()` 现在返回独立 EC11 队列，元素类型为 `hal_ec11_msg_t`；`event_broker_get_queue()` 也会真正收到全部 broker 事件。
+9. **HC-SR04 测距加固**：Trig=GPIO8；5V Echo 经电平转换后进 GPIO9，由双边沿 ISR 记录脉宽，任务等待信号量，不再忙等。
+10. **事件总线收敛**：`hal_ec11_get_queue()` 返回独立 EC11 队列；统一 broker 主队列及 `event_broker_get_queue()` 已删除，所有消费者必须显式订阅。
 11. **I2S 距离过近告警**（2026-05-09）：新增 `hal_audio_out.h/.c`、`voice_assets.*`、`voice_prompt.*`；I2S 引脚使用 GPIO13/14/15 输出，GPIO16 预留麦克风输入，GPIO17/MCLK 当前未驱动；`consumer_task` 订阅 `EVENT_TYPE_HCSR04_DISTANCE`，在距离小于 10cm 时触发 `audio_task` 播报固定中文语音，并做锁存与 3 秒节流。
 
 ---
@@ -206,13 +209,14 @@ hcsr04_task (core 1, 优先级 10) ──→ event_broker(EVENT_TYPE_HCSR04_DIST
 ## 6. 如何编译与烧录
 
 ```bash
-cd /home/mikurubeam/Desktop/espattack
+cd embeddedDesktopRobot
 ./flash.sh          # build + flash + monitor
 ./flash.sh build    # 仅编译
 ./flash.sh monitor  # 仅串口监控
+ESP_PORT=/dev/cu.usbmodem1101 ./flash.sh
 ```
 
-> `flash.sh` 内部设置了 toolchain PATH，删 build 目录后重建时无需额外配置。
+> 先导出 ESP-IDF 6.x 环境。脚本不再硬编码工具链目录或串口。
 
 ---
 
@@ -221,8 +225,8 @@ cd /home/mikurubeam/Desktop/espattack
 ### HAL 层原则
 - `hal/` 目录下的代码**只依赖 ESP-IDF 底层 API**，不引用 `main.c` 或网络层变量。
 - **禁止在 ISR 内调用任何可能阻塞的 API**（信号量、队列发送阻塞、malloc 等）。
-- `hal_ec11_get_queue()` 的队列元素类型是 `hal_ec11_msg_t`；如需统一监听所有 broker 事件，改用 `event_broker_get_queue()`。
-- 新增传感器/执行器时，按 `hal_xxx.h / hal_xxx.c` 的命名规范新建文件，`main/CMakeLists.txt` 会自动递归收集 `.c` 文件。
+- `hal_ec11_get_queue()` 的队列元素类型是 `hal_ec11_msg_t`；需要 broker 事件时用 `event_broker_subscribe()` 显式订阅。
+- 新增传感器/执行器时，按 `hal_xxx.h / hal_xxx.c` 命名；`main/CMakeLists.txt` 会收集 `hal/*.c`。
 - SPI 传输中每 20 行必须调用 `vTaskDelay(1)` 让出 CPU，防止阻塞 scheduler。
 
 ### GC9A01 调试提示
@@ -231,15 +235,16 @@ cd /home/mikurubeam/Desktop/espattack
 - 当前稳定启动顺序是：`event_broker` → `servo/rgb` → `consumer/servo/rgb task` → `hal_gc9a01_init()` → `lvgl_task` → `hal_ec11_init()`。
 - MADCTL=0x00 设置标准 RGB 模式。
 - **RGB565 字节序修复**：颜色修正在 `hal_gc9a01_draw_bitmap()` 内部实现（BGR565 位交换 + 字节交换），`lvgl_flush_cb` 无需额外处理。
-- **LVGL 心跳**：`lvgl_task` 循环中必须每周期调用 `lv_tick_inc(10)`，否则 `lv_timer_handler()` 永远不会触发重绘。
+- **LVGL 心跳**：通过 `lv_tick_set_cb()` 读取 `esp_timer` 单调毫秒时钟；不要再按循环次数调用 `lv_tick_inc()`。
 - 每次 SPI 传输中每 20 行调用 `vTaskDelay(1)` 让出 CPU。
 
-### 重新启用网络层
-如需恢复 WiFi + MQTT：
-1. 修改 `main/CMakeLists.txt` 的 `REQUIRES`，加入 `esp_wifi esp-mqtt nvs_flash`。
-2. 在 `main.c` 中恢复 `net_wifi.h`、`net_mqtt.h` 引用及初始化逻辑。
-3. `net_wifi_init()` 已内置 NVS 初始化；`net_mqtt.c` 只接受与 `TOPIC_COMMANDS` 完全相等的 topic，并从 JSON 中提取第一个 `"angle": <0..180>` 整数。
-4. 参考 `docs/ARCHITECTURE.md` 或 `docs/PROJECT_LOG.md` 4.4 节。
+### MiniMax 云能力
+- 设备只调用 `main/net/minimax_gateway_client.*`，MiniMax API Key 不得写入固件。
+- 连接顺序：`net_wifi_init()` → `net_wifi_wait_connected()` → `net_time_sync()` → `minimax_gateway_chat()`。
+- 设备密钥一机一密，请通过安全的量产/配置流程写入；不要提交生产密钥。
+- 调用前必须完成 Wi-Fi 连接和 SNTP 校时，并从独立低优先级网络任务调用。
+- 云端只允许固定模式与固定提示词，并做 HMAC、防重放、限流、日配额和输出校验。
+- 部署见 `cloud/minimax-gateway/README.md`。
 
 ---
 
@@ -252,4 +257,4 @@ cd /home/mikurubeam/Desktop/espattack
 - **已知问题**：无阻塞级问题；若快速旋转仍偶发丢步，优先检查机械编码器本体与供电噪声。
 
 *文档维护者：AI Agent + 人类开发者*  
-*最后一次更新：2026-05-20*
+*最后一次更新：2026-07-26*

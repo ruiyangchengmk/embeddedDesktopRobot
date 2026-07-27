@@ -5,7 +5,10 @@
  *   HC-SR04 VCC  → 5V
  *   HC-SR04 GND  → GND
  *   HC-SR04 Trig → GPIO8
- *   HC-SR04 Echo → GPIO9
+ *   HC-SR04 Echo → 电阻分压/电平转换 → GPIO9
+ *
+ * IMPORTANT: HC-SR04 Echo is a 5V logic output. Never connect it directly
+ * to the ESP32-S3. Reduce it to 3.3V with a divider or level shifter.
  */
 
 #ifndef HAL_HCSR04_H
@@ -18,7 +21,7 @@ extern "C" {
 #endif
 
 /**
- * @brief Initialize HC-SR04 GPIO and timer resources.
+ * @brief Initialize HC-SR04 GPIO, edge ISR and semaphore resources.
  *
  * @return HAL_OK on success.
  */
@@ -34,7 +37,8 @@ hal_err_t hal_hcsr04_deinit(void);
 /**
  * @brief Trigger a measurement and return the distance in centimeters.
  *
- * This is a blocking call (~20ms typical).
+ * The calling task waits on a semaphore while the Echo pulse is captured by
+ * a GPIO edge ISR. It can block for up to 40ms, but does not busy-wait.
  *
  * @return Distance in cm (2~400), or -1 on timeout/error.
  */

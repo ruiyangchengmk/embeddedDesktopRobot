@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-gen_config.py — 从 control/*.json 生成 main/app_config.h
+gen_config.py — 从 control/*.json 生成构建配置头与资源清单
 
 用法:
-    python3 gen_config.py [--output main/app_config.h] [--input-dir control]
+    python3 gen_config.py [--output path/app_config.h] [--input-dir control]
 
 运行时机:
-    - 编译前由 CMake 自定义命令调用
+    - CMake 配置阶段自动调用
     - 或手动运行: python3 gen_config.py
 """
 
@@ -26,21 +26,33 @@ def load_json(path):
 
 
 def validate_angle(val, name):
-    if not isinstance(val, (int, float)) or val < 0 or val > 180:
-        raise ValueError(f"{name} must be 0-180, got {val}")
-    return int(val)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 180:
+        raise ValueError(f"{name} must be an integer in 0-180, got {val}")
+    return val
 
 
 def validate_rgb(val, name):
+    if not isinstance(val, dict):
+        raise ValueError(f"{name} must be an RGB object")
     for c in ["r", "g", "b"]:
-        if c not in val or not isinstance(val[c], int) or val[c] < 0 or val[c] > 255:
+        if (c not in val or isinstance(val[c], bool) or
+                not isinstance(val[c], int) or val[c] < 0 or val[c] > 255):
             raise ValueError(f"{name}.{c} must be 0-255, got {val}")
     return val
 
 
 def validate_positive_int(val, name):
-    if not isinstance(val, int) or val <= 0:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
         raise ValueError(f"{name} must be a positive integer, got {val}")
+    return val
+
+
+def validate_int_range(val, name, min_value, max_value):
+    if (isinstance(val, bool) or not isinstance(val, int) or
+            val < min_value or val > max_value):
+        raise ValueError(
+            f"{name} must be an integer in {min_value}-{max_value}, got {val}"
+        )
     return val
 
 
@@ -72,6 +84,30 @@ def emit_display_defaults(out, display_type):
     out.append("#define CFG_CLOCK_ANALOG_MIN_LEN  80")
     out.append("#define CFG_CLOCK_ANALOG_SEC_LEN  90")
     out.append("#define CFG_CLOCK_ANALOG_SHOW_SEC 1")
+
+
+def active_display_type(mode_select):
+    if not mode_select:
+        return "images_display_1"
+    active = [m for m in mode_select if m.get("isCurrent", False)]
+    if len(active) > 1:
+        raise ValueError("modeSelect.json must contain at most one active display mode")
+    return active[0].get("displayType", "images_display_1") if active else "images_display_1"
+
+
+def generate_cmake_assets(base_dir, mode_select):
+    display_type = active_display_type(mode_select)
+    image_dir = os.path.join(base_dir, "control", "images", "c")
+    by_mode = {
+        "images_display_1": ["resized-image.c"],
+        "images_display_2": ["emotion1.c", "emotion2.c", "emotion3.c", "emotion4.c"],
+        "clockDisplay": [],
+    }
+    filenames = by_mode.get(display_type, [])
+    lines = ["set(CONFIGURED_IMAGE_SOURCES"]
+    lines.extend(f'    "{os.path.join(image_dir, name)}"' for name in filenames)
+    lines.append(")")
+    return "\n".join(lines) + "\n"
 
 
 def generate_header(configs, mode_select):
@@ -106,6 +142,7 @@ def generate_header(configs, mode_select):
     out.append("")
     out.append("#ifndef APP_CONFIG_H")
     out.append("#define APP_CONFIG_H")
+    out.append("#include <stdint.h>")
     out.append("")
     out.append("/* ---- Encoder ---- */")
     out.append(f"#define CFG_ENCODER_STEP_SIZE   {enc_step}")
@@ -147,6 +184,11 @@ def generate_header(configs, mode_select):
     out.append("")
     out.append("/* ---- Display Mode ---- */")
     if mode_select:
+        if not isinstance(mode_select, list):
+            raise ValueError("modeSelect.json must contain a JSON array")
+        active_modes = [m for m in mode_select if m.get("isCurrent", False)]
+        if len(active_modes) > 1:
+            raise ValueError("modeSelect.json must contain at most one active display mode")
         active = None
         for m in mode_select:
             if m.get("isCurrent", False):
@@ -192,10 +234,26 @@ def generate_header(configs, mode_select):
                 out.append(f"#define CFG_CLOCK_SHOW_TIME       {1 if clock.get('showTime', True) else 0}")
                 out.append(f"#define CFG_CLOCK_UPDATE_MS       {update_ms}")
                 analog = clock.get("analogStyle", {})
-                out.append(f"#define CFG_CLOCK_ANALOG_FACE_R   {analog.get('faceRadius', 100)}")
-                out.append(f"#define CFG_CLOCK_ANALOG_HOUR_LEN {analog.get('hourHandLength', 60)}")
-                out.append(f"#define CFG_CLOCK_ANALOG_MIN_LEN  {analog.get('minuteHandLength', 80)}")
-                out.append(f"#define CFG_CLOCK_ANALOG_SEC_LEN  {analog.get('secondHandLength', 90)}")
+                face_radius = validate_int_range(
+                    analog.get("faceRadius", 100),
+                    "modeSelect.clock.analogStyle.faceRadius", 40, 120
+                )
+                hour_len = validate_int_range(
+                    analog.get("hourHandLength", 60),
+                    "modeSelect.clock.analogStyle.hourHandLength", 10, face_radius
+                )
+                minute_len = validate_int_range(
+                    analog.get("minuteHandLength", 80),
+                    "modeSelect.clock.analogStyle.minuteHandLength", 10, face_radius
+                )
+                second_len = validate_int_range(
+                    analog.get("secondHandLength", 90),
+                    "modeSelect.clock.analogStyle.secondHandLength", 10, face_radius
+                )
+                out.append(f"#define CFG_CLOCK_ANALOG_FACE_R   {face_radius}")
+                out.append(f"#define CFG_CLOCK_ANALOG_HOUR_LEN {hour_len}")
+                out.append(f"#define CFG_CLOCK_ANALOG_MIN_LEN  {minute_len}")
+                out.append(f"#define CFG_CLOCK_ANALOG_SEC_LEN  {second_len}")
                 out.append(f"#define CFG_CLOCK_ANALOG_SHOW_SEC {1 if analog.get('showSecondHand', True) else 0}")
             else:
                 out.append("// Unknown display type, provide safe disabled-mode defaults")
@@ -251,11 +309,14 @@ def main():
                         help="Directory containing JSON config files")
     parser.add_argument("--output", default="main/app_config.h",
                         help="Output header file path")
+    parser.add_argument("--cmake-output",
+                        help="Optional generated CMake file listing active image assets")
     args = parser.parse_args()
 
     base = os.path.dirname(os.path.abspath(__file__))
     input_dir = os.path.join(base, args.input_dir)
     output_path = os.path.join(base, args.output)
+    cmake_output_path = os.path.join(base, args.cmake_output) if args.cmake_output else None
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
@@ -286,6 +347,10 @@ def main():
 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(header)
+    if cmake_output_path:
+        os.makedirs(os.path.dirname(cmake_output_path), exist_ok=True)
+        with open(cmake_output_path, "w", encoding="utf-8") as f:
+            f.write(generate_cmake_assets(base, mode_select))
 
     now = datetime.datetime.now()
     print(f"Generated: {output_path}")

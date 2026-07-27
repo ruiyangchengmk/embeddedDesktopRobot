@@ -16,7 +16,8 @@
 #include <time.h>
 
 static const char *TAG = "HAL_CLOCK";
-static int64_t s_start_us = 0;  // 上电时的时间戳（微秒）
+static int64_t s_boot_us = 0;
+static time_t s_epoch_at_boot = 0;
 static bool s_init_ok = false;
 
 static const char *s_dow_names[] = {
@@ -34,21 +35,20 @@ int hal_clock_init(void)
     tm_build.tm_hour = CFG_BUILD_HOUR;
     tm_build.tm_min  = CFG_BUILD_MIN;
     tm_build.tm_sec  = 0;
-    tm_build.tm_isdst = 0;
+    tm_build.tm_isdst = -1;
 
     time_t build_epoch = mktime(&tm_build);
     if (build_epoch == (time_t)-1) {
         build_epoch = 0;
     }
 
-    // 计算从编译时刻到当前 boot 的时间偏移
-    int64_t boot_us = esp_timer_get_time();
-    s_start_us = boot_us - (int64_t)build_epoch * 1000000LL;
+    s_boot_us = esp_timer_get_time();
+    s_epoch_at_boot = build_epoch;
 
     s_init_ok = true;
-    ESP_LOGI(TAG, "Clock initialized from build time: %04d-%02d-%02d %02d:%02d (boot_offset=%lld us)",
+    ESP_LOGI(TAG, "Clock initialized from build time: %04d-%02d-%02d %02d:%02d",
              CFG_BUILD_YEAR, CFG_BUILD_MONTH, CFG_BUILD_DAY,
-             CFG_BUILD_HOUR, CFG_BUILD_MIN, (long long)s_start_us);
+             CFG_BUILD_HOUR, CFG_BUILD_MIN);
     return 0;
 }
 
@@ -59,30 +59,18 @@ void hal_clock_get_time(hal_clock_time_t *out)
         return;
     }
 
-    int64_t elapsed_us = esp_timer_get_time() - s_start_us;
-    int64_t total_sec = elapsed_us / 1000000LL;
-
-    int day_index = (int)(total_sec / 86400LL);  // 0-indexed days since boot
-    int sec_of_day = (int)(total_sec % 86400LL);
-
-    int hour = sec_of_day / 3600;
-    int minute = (sec_of_day % 3600) / 60;
-    int second = sec_of_day % 60;
-
-    // Build a struct tm for date calculations
+    int64_t elapsed_sec = (esp_timer_get_time() - s_boot_us) / 1000000LL;
+    time_t current_epoch = s_epoch_at_boot + (time_t)elapsed_sec;
     struct tm tm_now;
     memset(&tm_now, 0, sizeof(tm_now));
-    // Fake epoch: 2026-01-01 00:00:00 was a Thursday (weekday=4)
-    // Add days since boot to get the actual date
-    time_t epoch_secs = 1767225600LL + (day_index * 86400LL);  // 2026-01-01 00:00:00 UTC
-    struct tm *gm = gmtime(&epoch_secs);
-    if (gm) {
-        tm_now = *gm;
+    if (!localtime_r(&current_epoch, &tm_now)) {
+        memset(out, 0, sizeof(*out));
+        return;
     }
 
-    out->hour = hour;
-    out->minute = minute;
-    out->second = second;
+    out->hour = tm_now.tm_hour;
+    out->minute = tm_now.tm_min;
+    out->second = tm_now.tm_sec;
     out->year = tm_now.tm_year + 1900;
     out->month = tm_now.tm_mon + 1;
     out->day = tm_now.tm_mday;

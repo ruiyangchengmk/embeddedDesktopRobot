@@ -63,14 +63,9 @@ hal_err_t event_broker_subscribe(event_type_t type, QueueHandle_t queue);
 hal_err_t event_broker_publish(event_type_t type, int32_t value);
 
 /**
- * @brief 强制广播事件（无节流，用于按键等瞬时事件）。
+ * @brief 从 ISR 强制广播事件（无节流，用于按键等瞬时事件）。
  */
-hal_err_t event_broker_broadcast(event_type_t type, int32_t value);
-
-/**
- * @brief 获取事件总线的主队列句柄（统一接收所有已发布/广播事件）。
- */
-QueueHandle_t event_broker_get_queue(void);
+hal_err_t event_broker_publish_from_isr(event_type_t type, int32_t value);
 
 #ifdef __cplusplus
 }
