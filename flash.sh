@@ -1,39 +1,57 @@
-#!/bin/bash
-# 使用 eim v6.0 环境直接烧录
+#!/usr/bin/env bash
 
-set -e
+set -euo pipefail
 
 cd "$(dirname "$0")"
-PORT="/dev/ttyACM0"
 
-# 显式设置 ESP-IDF 环境变量，避免 idf_component_manager 报 TypeError
-export ESP_IDF_VERSION=6.0.0
-export IDF_PYTHON_ENV_PATH="$HOME/.espressif/tools/python/v6.0/venv"
-
-# eim v6.0 环境的固定路径
-PYTHON="$HOME/.espressif/tools/python/v6.0/venv/bin/python"
-IDF_PY="$HOME/.espressif/v6.0/esp-idf/tools/idf.py"
-XTENSA_TOOLCHAIN="$HOME/.espressif/tools/xtensa-esp-elf/esp-15.2.0_20251204/xtensa-esp-elf/bin"
-NINJA="$HOME/.espressif/tools/ninja/1.12.1"
-export PATH="$XTENSA_TOOLCHAIN:$NINJA:$PATH"
-
-# 如果 build 目录被其他 Python 配置过，直接删掉重建
-if [ -f "build/CMakeCache.txt" ]; then
-    OLD_PYTHON=$(grep "^PYTHON:UNINITIALIZED=" build/CMakeCache.txt | cut -d'=' -f2 || true)
-    if [ -n "$OLD_PYTHON" ] && [ "$OLD_PYTHON" != "$PYTHON" ]; then
-        echo "[INFO] build 目录与当前 Python 环境不一致，清理后重建..."
-        rm -rf build
-    fi
+if [[ -n "${IDF_PATH:-}" && -f "${IDF_PATH}/export.sh" ]]; then
+    # shellcheck disable=SC1090
+    source "${IDF_PATH}/export.sh" >/dev/null
 fi
 
-# 每次编译前先生成 app_config.h
-echo "[INFO] Generating app_config.h from control/*.json..."
-"$PYTHON" gen_config.py --input-dir control --output main/app_config.h
-
-if [ "$1" == "build" ]; then
-    "$PYTHON" "$IDF_PY" build
-elif [ "$1" == "monitor" ]; then
-    "$PYTHON" "$IDF_PY" -p "$PORT" monitor
+if command -v idf.py >/dev/null 2>&1; then
+    IDF_PY="$(command -v idf.py)"
+elif [[ -n "${IDF_PATH:-}" && -f "${IDF_PATH}/tools/idf.py" ]]; then
+    IDF_PY="${IDF_PATH}/tools/idf.py"
 else
-    "$PYTHON" "$IDF_PY" -p "$PORT" build flash monitor
+    echo "ERROR: idf.py not found. Install ESP-IDF 6.x and source export.sh first." >&2
+    exit 1
 fi
+
+detect_port() {
+    if [[ -n "${ESP_PORT:-}" ]]; then
+        printf '%s\n' "${ESP_PORT}"
+        return
+    fi
+
+    local candidate
+    for candidate in /dev/cu.usbmodem* /dev/cu.SLAB_USBtoUART* /dev/ttyACM* /dev/ttyUSB*; do
+        if [[ -e "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return
+        fi
+    done
+
+    echo "ERROR: serial port not found. Set ESP_PORT explicitly." >&2
+    exit 1
+}
+
+command_name="${1:-all}"
+case "${command_name}" in
+    build)
+        "${IDF_PY}" build
+        ;;
+    flash)
+        "${IDF_PY}" -p "$(detect_port)" build flash
+        ;;
+    monitor)
+        "${IDF_PY}" -p "$(detect_port)" monitor
+        ;;
+    all)
+        "${IDF_PY}" -p "$(detect_port)" build flash monitor
+        ;;
+    *)
+        echo "Usage: $0 [build|flash|monitor|all]" >&2
+        exit 2
+        ;;
+esac

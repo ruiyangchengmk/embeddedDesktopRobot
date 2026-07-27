@@ -1,0 +1,6 @@
+.env
+secrets/*.json
+!secrets/devices.example.json
+secrets/caddy-root.crt
+__pycache__/
+.pytest_cache/

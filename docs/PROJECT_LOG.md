@@ -21,8 +21,21 @@
 | v0.13 | 2026-05-08 | 配置与接口自洽收尾：`gen_config.py` 增加严格校验；`hal_ec11_get_queue()` 改为返回独立 EC11 队列（`hal_ec11_msg_t`）；`event_broker_get_queue()` 真正接收所有 broker 事件；`rgb` 改为单槽覆盖队列；任务创建与 GC9A01 启动增加失败保护；保留网络层补齐 NVS 初始化与 MQTT topic/payload 校验。 |
 | v0.14 | 2026-05-09 | I2S 距离过近告警：新增 `hal_audio_out`、`voice_assets`、`voice_prompt`；GPIO13/14/15 驱动功放，GPIO17 作为可选 MCLK 预留，GPIO16 预留麦克风；HC-SR04 距离小于 10cm 时播报固定中文语音“距离过近”，并做 3 秒节流。 |
 | v0.15 | 2026-05-20 | 在线女声 PCM 素材固化：告警改为固定中文自然女声；修复音频生成时 `silenceremove` 误把句中停顿当结尾导致只播放开头的问题；增加上电长音频自检与素材时长日志，I2S 播放保持完整读完后再接受下一次告警。 |
+| v0.16 | 2026-07-26 | 全面可靠性收敛与云端扩展：修复事件队列、时钟日期、LVGL tick/模式显示、音频竞态和 SPI 内存问题；HC-SR04 改为 ISR+信号量并明确 5V Echo 降压；恢复 WDT/Octal PSRAM；配置/资源纳入 CMake；LVGL 改用组件管理器；新增腾讯云 MiniMax HTTPS/HMAC 网关与策略测试。 |
 
 ---
+
+## 0.16 更新摘要（2026-07-26）
+
+1. 删除无人消费且会持续写满的 broker 主队列，所有消费者显式订阅。
+2. HC-SR04 使用 GPIO 双边沿 ISR 捕获 Echo，任务最多等待 40ms 且不忙等；Echo 必须从 5V 降到 3.3V。
+3. LVGL 使用 `esp_timer` 单调 tick；修复时钟日期推进、显示配置和按键重置行为。
+4. GC9A01 改用固定 DMA 行缓冲，检查 SPI 错误，不再每次刷新分配内存。
+5. 恢复任务/中断看门狗与 N16R8 Octal PSRAM；`flash.sh` 去除路径/串口硬编码。
+6. LVGL 9.2.2 改由 ESP-IDF Component Manager 获取，构建时只编译当前显示模式资源。
+7. 新增腾讯云 MiniMax 网关：一机一密 HMAC、nonce 防重放、限流/日配额、固定模型与提示词、输入/输出校验。
+
+> 下方旧版本章节记录当时实现，不能覆盖以上当前口径。
 
 ## 0.12 更新摘要（2026-05-08）
 

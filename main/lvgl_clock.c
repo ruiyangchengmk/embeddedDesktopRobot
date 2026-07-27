@@ -31,8 +31,8 @@ static lv_point_precise_t s_min_points[2];
 static lv_point_precise_t s_sec_points[2];
 
 // 表盘尺寸 (240x240 屏幕，居中)
-#define SCALE_SIZE  220
-#define SCALE_R     (SCALE_SIZE / 2)
+#define SCALE_R     CFG_CLOCK_ANALOG_FACE_R
+#define SCALE_SIZE  (SCALE_R * 2)
 
 // ----------------------------------------------------------------
 // Digital mode: labels
@@ -52,11 +52,26 @@ static void create_digital_objects(lv_obj_t *scr)
 
 static void show_digital(bool show)
 {
-    if (show) {
+    if (!show) {
+        lv_obj_add_flag(s_time_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_date_label, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    bool show_time = CFG_CLOCK_SHOW_TIME &&
+                     (s_content == CONTENT_TIME_ONLY || s_content == CONTENT_TIME_DATE);
+    bool show_date = CFG_CLOCK_SHOW_DATE &&
+                     (s_content == CONTENT_DATE_ONLY || s_content == CONTENT_TIME_DATE ||
+                      s_content == CONTENT_DOW_DATE);
+
+    if (show_time) {
         lv_obj_remove_flag(s_time_label, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(s_date_label, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_add_flag(s_time_label, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (show_date) {
+        lv_obj_remove_flag(s_date_label, LV_OBJ_FLAG_HIDDEN);
+    } else {
         lv_obj_add_flag(s_date_label, LV_OBJ_FLAG_HIDDEN);
     }
 }
@@ -145,11 +160,14 @@ static void update_analog_hands(void)
      * Second hand: separate line (not using lv_scale needle) */
     int hour_value = (t.hour % 12) * 5 + (t.minute / 12);
 
-    lv_scale_set_line_needle_value(s_scale_obj, s_hour_needle, 60, hour_value);
-    lv_scale_set_line_needle_value(s_scale_obj, s_min_needle,  80, t.minute);
+    lv_scale_set_line_needle_value(
+        s_scale_obj, s_hour_needle, CFG_CLOCK_ANALOG_HOUR_LEN, hour_value);
+    lv_scale_set_line_needle_value(
+        s_scale_obj, s_min_needle, CFG_CLOCK_ANALOG_MIN_LEN, t.minute);
 
     if (CFG_CLOCK_ANALOG_SHOW_SEC && s_sec_needle) {
-        lv_scale_set_line_needle_value(s_scale_obj, s_sec_needle, 95, t.second);
+        lv_scale_set_line_needle_value(
+            s_scale_obj, s_sec_needle, CFG_CLOCK_ANALOG_SEC_LEN, t.second);
     }
 }
 
@@ -208,6 +226,7 @@ void lvgl_clock_set_mode(clock_display_mode_t mode)
     if (s_mode == CLOCK_DIGITAL) {
         show_analog(false);
         show_digital(true);
+        update_digital_labels();
     } else {
         show_digital(false);
         show_analog(true);
@@ -221,6 +240,10 @@ void lvgl_clock_set_mode(clock_display_mode_t mode)
 void lvgl_clock_next_content(void)
 {
     s_content = (clock_content_t)((s_content + 1) % CONTENT_COUNT);
+    if (s_mode == CLOCK_DIGITAL) {
+        show_digital(true);
+        update_digital_labels();
+    }
     ESP_LOGI(TAG, "Clock content: %d", s_content);
 }
 

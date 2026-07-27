@@ -31,7 +31,6 @@ typedef struct {
 
 static subscriber_t s_subscribers[MAX_SUBSCRIBERS];
 static int s_subscriber_count = 0;
-static QueueHandle_t s_broker_queue = NULL;
 static int64_t s_last_publish_us[EVENT_TYPE_MAX] = {0};  // 按 event_type 索引
 static int64_t s_last_drop_log_us = 0;
 static bool s_initialized = false;
@@ -54,17 +53,6 @@ static bool should_throttle(event_type_t type)
 
 static void broadcast_event(broker_event_t *ev)
 {
-    if (s_broker_queue) {
-        BaseType_t sent = xQueueSend(s_broker_queue, ev, 0);
-        if (sent != pdTRUE) {
-            int64_t now = esp_timer_get_time();
-            if ((now - s_last_drop_log_us) >= 500000) {
-                ESP_LOGW(TAG, "Drop event type=%d for broker queue", ev->type);
-                s_last_drop_log_us = now;
-            }
-        }
-    }
-
     for (int i = 0; i < s_subscriber_count; i++) {
         if (s_subscribers[i].type == ev->type || s_subscribers[i].type == EVENT_TYPE_ALL) {
             BaseType_t sent = xQueueSend(s_subscribers[i].queue, ev, 0);
@@ -82,10 +70,6 @@ static void broadcast_event(broker_event_t *ev)
 
 static void broadcast_event_from_isr(broker_event_t *ev, BaseType_t *woken)
 {
-    if (s_broker_queue) {
-        (void)xQueueSendFromISR(s_broker_queue, ev, woken);
-    }
-
     for (int i = 0; i < s_subscriber_count; i++) {
         if (s_subscribers[i].type == ev->type || s_subscribers[i].type == EVENT_TYPE_ALL) {
             BaseType_t sent = xQueueSendFromISR(s_subscribers[i].queue, ev, woken);
@@ -102,12 +86,6 @@ hal_err_t event_broker_init(void)
 {
     if (s_initialized) return HAL_OK;
 
-    s_broker_queue = xQueueCreate(10, sizeof(broker_event_t));
-    if (s_broker_queue == NULL) {
-        ESP_LOGE(TAG, "Failed to create broker queue");
-        return HAL_ERR;
-    }
-
     s_subscriber_count = 0;
     s_initialized = true;
     ESP_LOGI(TAG, "Event broker initialized");
@@ -117,10 +95,6 @@ hal_err_t event_broker_init(void)
 hal_err_t event_broker_deinit(void)
 {
     if (!s_initialized) return HAL_OK;
-    if (s_broker_queue) {
-        vQueueDelete(s_broker_queue);
-        s_broker_queue = NULL;
-    }
     s_subscriber_count = 0;
     s_initialized = false;
     return HAL_OK;
@@ -155,12 +129,7 @@ hal_err_t event_broker_publish(event_type_t type, int32_t value)
     return HAL_OK;
 }
 
-QueueHandle_t event_broker_get_queue(void)
-{
-    return s_broker_queue;
-}
-
-hal_err_t event_broker_broadcast(event_type_t type, int32_t value)
+hal_err_t event_broker_publish_from_isr(event_type_t type, int32_t value)
 {
     if (!s_initialized) return HAL_ERR_NOT_INIT;
 

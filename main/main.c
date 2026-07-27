@@ -19,6 +19,7 @@
  */
 
 #include <stdio.h>
+#include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -41,7 +42,6 @@
 #include "event_broker.h"
 #include "voice_prompt.h"
 #include "lvgl.h"
-#include "lvgl/src/draw/sw/lv_draw_sw.h"
 
 static const char *TAG = "APP";
 #define APP_RUN_GC9A01_SPI_TEST 0
@@ -59,7 +59,8 @@ static QueueHandle_t s_hcsr04_queue = NULL;
 static QueueHandle_t s_consumer_queue = NULL;
 static QueueHandle_t s_audio_queue = NULL;
 static int64_t s_last_consumer_log_us = 0;
-static volatile bool s_audio_playing = false;
+static atomic_bool s_audio_available = ATOMIC_VAR_INIT(false);
+static atomic_bool s_audio_playing = ATOMIC_VAR_INIT(false);
 
 // 消费者消息格式
 typedef struct {
@@ -88,9 +89,9 @@ static void send_rgb_msg(const angle_msg_t *msg)
     xQueueOverwrite(s_rgb_queue, msg);
 }
 
-static void send_audio_request(const audio_request_t *req)
+static bool send_audio_request(const audio_request_t *req)
 {
-    (void)xQueueSend(s_audio_queue, req, 0);
+    return xQueueSend(s_audio_queue, req, 0) == pdTRUE;
 }
 
 static bool create_task_checked(TaskFunction_t task_fn,
@@ -169,16 +170,20 @@ static void consumer_task(void *arg)
             if (dist_cm_x100 >= 0 &&
                 dist_cm_x100 < TOO_CLOSE_THRESHOLD_CM_X100 &&
                 !too_close_latched &&
-                !s_audio_playing &&
+                atomic_load(&s_audio_available) &&
+                !atomic_load(&s_audio_playing) &&
                 (now_us - last_too_close_warn_us) >= TOO_CLOSE_COOLDOWN_US) {
                 audio_request_t req = {
                     .play_warning = 1,
                 };
-                send_audio_request(&req);
-                too_close_latched = true;
-                last_too_close_warn_us = now_us;
-                ESP_LOGI(TAG, "[audio] too close warning queued: %.2f cm",
-                         dist_cm_x100 / 100.0f);
+                if (send_audio_request(&req)) {
+                    too_close_latched = true;
+                    last_too_close_warn_us = now_us;
+                    ESP_LOGI(TAG, "[audio] too close warning queued: %.2f cm",
+                             dist_cm_x100 / 100.0f);
+                } else {
+                    ESP_LOGW(TAG, "[audio] warning queue full; request not latched");
+                }
             }
             continue;
         }
@@ -230,8 +235,8 @@ static void servo_task(void *arg)
                 // 清空积压消息，只保留最新目标值。
             }
             if (msg.button) {
-                target = CFG_SERVO_INITIAL;
-                current = CFG_SERVO_INITIAL;
+                target = msg.servo_target;
+                current = msg.servo_target;
                 hal_servo_set_angle(current);
                 ESP_LOGI(TAG, "[servo] BTN reset -> %d", current);
             } else {
@@ -268,9 +273,7 @@ static void rgb_task(void *arg)
     while (1) {
         angle_msg_t msg;
         if (xQueueReceive(s_rgb_queue, &msg, pdMS_TO_TICKS(100)) == pdTRUE) {
-            if (!msg.button) {
-                hal_rgb_set_color(msg.r, msg.g, msg.b);
-            }
+            hal_rgb_set_color(msg.r, msg.g, msg.b);
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -282,35 +285,46 @@ static void rgb_task(void *arg)
 static void audio_task(void *arg)
 {
     if (hal_audio_out_init() != HAL_OK) {
+        atomic_store(&s_audio_available, false);
         ESP_LOGW(TAG, "[audio] init failed, audio task disabled");
         vTaskDelete(NULL);
         return;
     }
+    atomic_store(&s_audio_available, true);
 
     while (1) {
         audio_request_t req;
         if (xQueueReceive(s_audio_queue, &req, portMAX_DELAY) == pdTRUE) {
-            s_audio_playing = true;
+            atomic_store(&s_audio_playing, true);
             if (req.play_warning && voice_prompt_play_too_close_warning() != HAL_OK) {
                 ESP_LOGW(TAG, "[audio] playback failed");
             }
-            s_audio_playing = false;
+            atomic_store(&s_audio_playing, false);
         }
     }
 }
 
 // ================================================================
-// 消费者4：HC-SR04 超声波测距（每 100ms 读取并广播）
+// 消费者4：HC-SR04 超声波测距（5Hz 读取并广播）
 // ================================================================
 static void hcsr04_task(void *arg)
 {
-    ESP_ERROR_CHECK(hal_hcsr04_init() == HAL_OK ? ESP_OK : ESP_FAIL);
+    if (hal_hcsr04_init() != HAL_OK) {
+        ESP_LOGE(TAG, "[hcsr04] initialization failed; distance sensing disabled");
+        vTaskDelete(NULL);
+        return;
+    }
     ESP_LOGI(TAG, "[hcsr04] task started on core %d", xPortGetCoreID());
+    int64_t last_log_us = 0;
 
     while (1) {
         float dist = hal_hcsr04_get_distance_cm();
         if (dist >= 0) {
-            ESP_LOGI(TAG, "[hcsr04] distance=%.1f cm", dist);
+            int64_t now_us = esp_timer_get_time();
+            if ((now_us - last_log_us) >= 1000000) {
+                ESP_LOGI(TAG, "[hcsr04] distance=%.1f cm", dist);
+                last_log_us = now_us;
+            }
             event_broker_publish(EVENT_TYPE_HCSR04_DISTANCE, (int32_t)(dist * 100));
         }
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -340,13 +354,21 @@ static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px
     int x_end   = area->x2 + 1;
     int y_end   = area->y2 + 1;
 
-    hal_gc9a01_draw_bitmap(x_start, y_start, x_end, y_end, px_map);
+    if (hal_gc9a01_draw_bitmap(x_start, y_start, x_end, y_end, px_map) != HAL_OK) {
+        ESP_LOGE(TAG, "[lvgl] display flush failed");
+    }
     lv_display_flush_ready(disp);
+}
+
+static uint32_t lvgl_tick_get_cb(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
 }
 
 static void lvgl_task(void *arg)
 {
     lv_init();
+    lv_tick_set_cb(lvgl_tick_get_cb);
 
     size_t buf_pixels = GC9A01_WIDTH * GC9A01_HEIGHT / 10;
     static lv_color_t *buf1 = NULL;
@@ -417,7 +439,7 @@ static void lvgl_task(void *arg)
 
         // ---- 更新超声波距离标签 ----
         broker_event_t dist_ev;
-        if (xQueueReceive(s_hcsr04_queue, &dist_ev, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (xQueueReceive(s_hcsr04_queue, &dist_ev, 0) == pdTRUE) {
             if (dist_ev.type == EVENT_TYPE_HCSR04_DISTANCE) {
                 float dist_cm = dist_ev.value / 100.0f;
                 static char dist_str[32];
@@ -428,7 +450,7 @@ static void lvgl_task(void *arg)
             }
         }
 
-        if (xQueueReceive(s_lvgl_queue, &msg, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (xQueueReceive(s_lvgl_queue, &msg, 0) == pdTRUE) {
 #if CFG_MODE_IMAGES_DISPLAY_1 && CFG_MODE_CLOCK_DISPLAY
             if (msg.button == 1) {
                 // 两种模式同时编译时：按键优先切换显示行为。
@@ -494,7 +516,6 @@ static void lvgl_task(void *arg)
         }
 #endif
 
-        lv_tick_inc(10);
         uint32_t time_till_next = lv_timer_handler();
 
         if (lvgl_loop_cnt % 500 == 0) {
@@ -513,8 +534,8 @@ static void lvgl_task(void *arg)
         if (time_till_next == 0) {
             ESP_LOGW(TAG, "[lvgl] timer_handler returned 0, timers may be stuck!");
         }
-        if (time_till_next > 100) {
-            time_till_next = 100;  // 限制异常大的睡眠时间
+        if (time_till_next > 10) {
+            time_till_next = 10;  // 保证输入与距离队列最多 10ms 被处理一次
         }
         lvgl_loop_cnt++;
         vTaskDelay(pdMS_TO_TICKS(time_till_next ? time_till_next : 1));
@@ -545,20 +566,24 @@ void app_main(void)
     ESP_ERROR_CHECK(event_broker_subscribe(EVENT_TYPE_ENCODER_ROTATE, s_consumer_queue));
     ESP_ERROR_CHECK(event_broker_subscribe(EVENT_TYPE_ENCODER_CLICK, s_consumer_queue));
     ESP_ERROR_CHECK(event_broker_subscribe(EVENT_TYPE_HCSR04_DISTANCE, s_consumer_queue));
-    ESP_ERROR_CHECK(event_broker_subscribe(EVENT_TYPE_HCSR04_DISTANCE, s_hcsr04_queue));
 
-    // ---- 先初始化不会主动产生日志风暴的 HAL ----
-    ESP_ERROR_CHECK(hal_servo_init() == HAL_OK ? ESP_OK : ESP_FAIL);
-    ESP_ERROR_CHECK(hal_rgb_init() == HAL_OK ? ESP_OK : ESP_FAIL);
+    // ---- 各硬件独立降级：一个外设初始化失败不阻断其他外设 ----
+    bool servo_ready = hal_servo_init() == HAL_OK;
+    bool rgb_ready = hal_rgb_init() == HAL_OK;
+    if (!servo_ready) ESP_LOGE(TAG, "Servo initialization failed; servo disabled");
+    if (!rgb_ready) ESP_LOGE(TAG, "RGB initialization failed; RGB disabled");
 
-    // ---- 启动消费者任务 ----
-    if (!create_task_checked(consumer_task, "consumer", 4096, 18, 0) ||
-        !create_task_checked(servo_task, "servo", 4096, 15, 0) ||
-        !create_task_checked(rgb_task, "rgb", 4096, 14, 0) ||
-        !create_task_checked(audio_task, "audio", 6144, 7, 1) ||
-        !create_task_checked(hcsr04_task, "hcsr04", 2048, 10, 1)) {
+    // consumer 是事件路由核心；其余任务均可独立失败。
+    if (!create_task_checked(consumer_task, "consumer", 4096, 18, 0)) {
         return;
     }
+    if (servo_ready) {
+        (void)create_task_checked(servo_task, "servo", 4096, 15, 0);
+    }
+    if (rgb_ready) {
+        (void)create_task_checked(rgb_task, "rgb", 4096, 14, 0);
+    }
+    (void)create_task_checked(audio_task, "audio", 6144, 7, 1);
 
     // ---- 可选 SPI bring-up 测试；正常运行默认跳过，避免阻塞 LVGL 启动 ----
 #if APP_RUN_GC9A01_SPI_TEST
@@ -573,12 +598,22 @@ void app_main(void)
     ESP_LOGI(TAG, ">>> hal_gc9a01_init() for LVGL...");
     if (hal_gc9a01_init() != HAL_OK) {
         ESP_LOGW(TAG, ">>> hal_gc9a01_init() FAILED");
-    } else if (!create_task_checked(lvgl_task, "lvgl", 8192, 5, 1)) {
-        return;
+    } else {
+        if (create_task_checked(lvgl_task, "lvgl", 8192, 5, 1)) {
+            // 仅在显示消费者存在时订阅，避免无人消费的距离队列永久写满。
+            if (event_broker_subscribe(
+                    EVENT_TYPE_HCSR04_DISTANCE, s_hcsr04_queue) != HAL_OK) {
+                ESP_LOGE(TAG, "LVGL distance subscription failed");
+            }
+        }
     }
 
+    (void)create_task_checked(hcsr04_task, "hcsr04", 3072, 4, 1);
+
     // ---- 最后启动 EC11，让显示链路先完全就绪 ----
-    ESP_ERROR_CHECK(hal_ec11_init() == HAL_OK ? ESP_OK : ESP_FAIL);
+    if (hal_ec11_init() != HAL_OK) {
+        ESP_LOGE(TAG, "EC11 initialization failed; local input disabled");
+    }
 
     ESP_LOGI(TAG, "System initialized");
 }

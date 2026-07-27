@@ -1,0 +1,1 @@
+"""MiniMax gateway application package."""

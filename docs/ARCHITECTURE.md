@@ -1,6 +1,10 @@
 # ESP32-S3 端侧控制系统 — 架构与开发文档
 
 > **文档目标**：本文档同时服务于人类开发者和 AI Agent。阅读后应能完整理解项目结构、当前实现状态、以及如何在此基础上进行扩展开发。
+>
+> **当前实现口径（2026-07-26）**：旧版本记录用于解释演进过程；当前行为以
+> 本节、`README.md` 与代码为准。LVGL 使用 `esp_timer` tick 回调，HC-SR04 使用
+> GPIO 边沿 ISR，事件总线没有全局主队列，任务/中断看门狗已启用。
 
 ---
 
@@ -13,7 +17,8 @@
 - `event_broker` 负责本地事件广播
 - `SG90`、`WS2812`、`GC9A01` 在独立任务中消费事件
 
-WiFi + MQTT 相关代码仍保留在仓库中，但不是当前默认运行路径。
+默认主链路不自动联网。仓库提供 ESP32 HTTPS/HMAC 客户端和可部署到腾讯云的
+MiniMax 安全网关；旧 WiFi + MQTT 文件保留作历史参考，但不参与当前构建。
 
 ### 1.2 系统愿景（保留的扩展方向）
 
@@ -53,25 +58,25 @@ WiFi + MQTT 相关代码仍保留在仓库中，但不是当前默认运行路�
 ### 1.3 当前进度
 - ✅ **本地控制链路稳定**：`EC11 → SG90 / RGB / GC9A01`
 - ✅ **显示启动链路稳定**：`hal_gc9a01_init()` 后再启动 `lvgl_task`
-- ✅ **编译 / 烧录 / monitor 已实机验证**
-- ⏳ **网络层保留待回接**：WiFi + MQTT 代码在仓库中，但当前默认未启用
+- ✅ **上一稳定版已完成编译 / 烧录 / monitor 实机验证**
+- ⏳ **v0.16 待在装有 ESP-IDF 6.x 的环境重新构建并上板回归**
+- ✅ **云网关代码就绪**：ESP32 HTTPS/HMAC 客户端 + 腾讯云 MiniMax 网关；默认不自动联网
 
 ---
 
 ## 2. 文件结构
 
 ```
-/home/mikurubeam/Desktop/espattack/   # 项目根目录
+embeddedDesktopRobot/                 # 项目根目录
 ├── CMakeLists.txt                    # ESP-IDF 顶层 CMake
 ├── sdkconfig                         # ESP-IDF 芯片配置
-├── flash.sh                         # 编译烧录脚本（含 gen_config.py 调用）
-├── gen_config.py                    # 配置生成器：control/*.json → main/app_config.h
+├── flash.sh                         # 跨 macOS/Linux 编译烧录脚本
+├── gen_config.py                    # 配置生成器：control/*.json → 构建目录
+├── cloud/minimax-gateway/           # FastAPI/Caddy/Docker 云网关
 ├── control/                         # 用户可编辑配置（JSON）
 │   ├── servo.json     # 舵机角度映射
 │   ├── rgb.json       # 颜色关键帧
 │   └── encoder.json   # 编码器步进/初始角度
-├── components/
-│   └── esp-mqtt/                     # 外部组件：乐鑫官方 MQTT 客户端库（当前未编译）
 ├── docs/
 │   ├── AGENTS.md                   # AI Agent 快速介入文档
 │   ├── PROJECT_LOG.md                # 过程日志（按时间线记录）
@@ -79,7 +84,6 @@ WiFi + MQTT 相关代码仍保留在仓库中，但不是当前默认运行路�
 │   └── TUTORIAL.md                   # 初学者教学文档
 └── main/                             # 主组件（ESP-IDF 应用入口）
     ├── CMakeLists.txt                # 自动收集 hal/*.c 和 main.c
-    ├── app_config.h                 # 自动生成（gen_config.py 产出，勿手动修改）
     ├── main.c                        # 顶层应用逻辑（初始化 + 多消费者任务）
     ├── hal/                          # 硬件抽象层 (Hardware Abstraction Layer)
     │   ├── hal_common.h              # 通用类型定义（颜色、错误码）
@@ -88,26 +92,29 @@ WiFi + MQTT 相关代码仍保留在仓库中，但不是当前默认运行路�
     │   ├── hal_ec11.h  / .c          # EC11 旋转编码器驱动
     │   ├── hal_gc9a01.h / .c        # GC9A01 圆形 LCD 驱动
     │   └── hal_hcsr04.h / .c        # HC-SR04 超声波测距驱动
-    └── net/                          # 网络通信层（代码完整，当前未编译）
-        ├── net_wifi.h / .c           # WiFi Station 模式
-        └── net_mqtt.h / .c           # MQTT 客户端
+    └── net/
+        ├── minimax_gateway_client.h/.c # 当前构建：HTTPS + HMAC
+        ├── net_wifi.h / .c           # 当前构建：运行时凭据 WiFi STA
+        ├── net_time_sync.h / .c      # 当前构建：SNTP 校时
+        └── net_mqtt.h / .c           # 历史 MQTT 代码（当前未编译）
 ```
 
 > **设计原则**：
 > - `hal/` 内的代码**不依赖任何应用层或网络层逻辑**，只封装底层寄存器/外设操作。
 > - `net/` 内的代码**不依赖任何 HAL 细节**，只负责网络连接与协议数据收发。
 > - `main.c` 作为**胶水层**，将 `hal` 和 `net` 连接起来。
-> - **配置系统**：所有应用参数通过 `control/*.json` 配置，`gen_config.py` 生成 `app_config.h`，代码无需改动即可更改行为。
+> - **配置系统**：所有应用参数通过 `control/*.json` 配置，CMake 调用
+>   `gen_config.py` 在构建目录生成头文件和当前模式资源清单。
 
 ---
 
 ## 3. 硬件清单与接线图
 
 ### 3.1 主控板
-- **型号**：ESP32-S3-DevKitC-1
+- **型号**：ESP32-S3-DevKitC-1 N16R8
 - **芯片**：ESP32-S3 (QFN56) rev v0.2
-- **特征**：240MHz 双核、Wi-Fi + BLE 5.0、8MB PSRAM、USB-Serial/JTAG 接口
-- **当前串口**：`/dev/ttyACM0`
+- **特征**：240MHz 双核、Wi-Fi + BLE 5.0、16MB Flash、8MB Octal PSRAM、USB-Serial/JTAG
+- **串口**：自动检测或用 `ESP_PORT` 指定
 - **开发框架**：ESP-IDF v6.0
 
 ### 3.2 已接入外设
@@ -136,7 +143,7 @@ WiFi + MQTT 相关代码仍保留在仓库中，但不是当前默认运行路�
 | **HC-SR04 VCC** | 红 | **5V** | USB 供电可直接驱动 | - |
 | **HC-SR04 GND** | 黑 | **GND** | - | - |
 | **HC-SR04 Trig** | 黄 | **GPIO8** | 发送脉冲 | - |
-| **HC-SR04 Echo** | 白 | **GPIO9** | 接收反射 | - |
+| **HC-SR04 Echo** | 白 | **电平转换后 GPIO9** | 5V 必须降到 3.3V | 禁止直连 |
 | **I2S BCLK** | BCLK | **GPIO13** | 模块 VCC 支持 3.3V-5V | 功放位时钟 |
 | **I2S LRCLK** | LRCLK / WS | **GPIO14** | - | 左右声道选择时钟 |
 | **I2S DOUT** | SDA | **GPIO15** | - | ESP32-S3 输出到功放 |
@@ -261,30 +268,44 @@ void hal_ec11_set_step(int step);         // 每旋转一格的步进值，默�
 ### 4.5 超声波测距模块：`hal_hcsr04`
 
 **文件**：`main/hal/hal_hcsr04.h`, `main/hal/hal_hcsr04.c`
-**底层驱动**：ESP-IDF `GPIO` + busy-wait 精确延时
-**默认 GPIO**：`Trig=GPIO8`, `Echo=GPIO9`
+**底层驱动**：ESP-IDF `GPIO ISR` + FreeRTOS binary semaphore
+**默认 GPIO**：`Trig=GPIO8`, `Echo=GPIO9`（5V Echo 必须先降到 3.3V）
 
 **接口**：
 ```c
 hal_err_t hal_hcsr04_init(void);
 hal_err_t hal_hcsr04_deinit(void);
-float     hal_hcsr04_get_distance_cm(void);  // 阻塞式，返回 cm 或 -1（超时/无效）
+float     hal_hcsr04_get_distance_cm(void);  // 等待信号量，返回 cm 或 -1
 ```
 
 **实现细节**：
 - 测量原理：Trig 发送 10μs 脉冲 → Echo 高电平宽度 = 往返时间 → `distance = time_us × 0.01715`
 - Trig 脉冲：`gpio_set_level(GPIO8, 1)` → `ets_delay_us(10)` → `gpio_set_level(GPIO8, 0)`
-- Echo 检测：纯 busy-wait `gpio_get_level()` 循环，`HCSR04_MAX_ITER = 30000`（~30ms 超时，对应 ~500cm）
+- Echo 检测：GPIO 双边沿 ISR 记录上升/下降时间，完成后释放二值信号量
+- 调用任务最多等待 40ms；等待时让出 CPU，不进行 busy-wait
 - 测量范围：2cm ~ 400cm，超出返回 -1
 - 测量频率：建议间隔 ≥ 60ms（60ms = 300cm 上限对应的回波时间）
 
-> **Core 亲和性**：`hcsr04_task` 必须运行在 **core 1**，避免与 GC9A01 SPI 总线争抢导致任务饿死。
+> **电气安全**：标准 HC-SR04 Echo 输出为 5V，不能直接连接 ESP32-S3。
+> 使用电阻分压或电平转换器降到 3.3V。
 
 ---
 
 ## 5. 网络通信层 (NET) 详细规范
 
-### 5.1 WiFi 模块：`net_wifi`
+### 5.0 当前 MiniMax HTTPS 网关
+
+- 设备客户端：`main/net/minimax_gateway_client.h/.c`
+- 云端服务：`cloud/minimax-gateway/`
+- 设备请求：HTTPS + `X-Device-ID` + 时间戳 + nonce + HMAC-SHA256
+- 云端策略：固定模型/系统提示词/token 上限；每机限流与日配额；字段、传感器范围和输出 JSON 校验
+- 密钥边界：MiniMax API Key 仅在腾讯云；设备仅保存一机一密的网关 secret
+- 运行约束：调用前必须完成 Wi-Fi 和 SNTP；同步 HTTP 调用必须放在独立网络任务
+- 推荐顺序：`net_wifi_init` → `net_wifi_wait_connected` → `net_time_sync` → `minimax_gateway_chat`
+
+部署和签名格式见 `cloud/minimax-gateway/README.md`。
+
+### 5.1 当前 WiFi 连接辅助模块
 
 **文件**：`main/net/net_wifi.h`, `main/net/net_wifi.c`  
 **底层驱动**：ESP-IDF `esp_wifi` + `esp_netif` + `nvs_flash`  
@@ -292,20 +313,22 @@ float     hal_hcsr04_get_distance_cm(void);  // 阻塞式，返回 cm 或 -1（�
 
 **接口**：
 ```c
-hal_err_t net_wifi_init(void);                        // 初始化并启动 WiFi STA
+hal_err_t net_wifi_init(const net_wifi_config_t *config); // 运行时传入凭据
 hal_err_t net_wifi_wait_connected(uint32_t timeout_ms); // 阻塞等待连接成功
+hal_err_t net_wifi_deinit(void);
 ```
 
 **实现细节**：
 - 使用 FreeRTOS `EventGroup` 等待 `IP_EVENT_STA_GOT_IP` 事件。
 - 断线自动重连，最多重试 10 次。
 - `net_wifi_init()` 内部会负责 `nvs_flash_init()`，并处理 `ESP_ERR_NVS_NO_FREE_PAGES / ESP_ERR_NVS_NEW_VERSION_FOUND`。
-- **配置修改**：请在 `main/net/net_wifi.c` 顶部修改 `WIFI_SSID` 和 `WIFI_PASS` 宏。
+- SSID/密码由应用层运行时传入，不在仓库硬编码；量产时从配网/NVS 获取。
+- 取得 IP 后调用 `net_time_sync()`，网关 HMAC 时间戳才能通过服务端校验。
 
-### 5.2 MQTT 模块：`net_mqtt`
+### 5.2 历史 MQTT 模块：`net_mqtt`
 
 **文件**：`main/net/net_mqtt.h`, `main/net/net_mqtt.c`  
-**底层驱动**：乐鑫官方 `esp-mqtt` 组件（已从 GitHub 拉取到 `components/esp-mqtt/`）  
+**底层驱动**：需要另行添加乐鑫 `esp-mqtt` 组件；当前仓库不包含且不编译
 **协议**：MQTT over TCP
 
 **接口**：
@@ -376,7 +399,7 @@ hal_err_t net_mqtt_publish_heartbeat(void);
 | `consumer_task` | **18** | 事件驱动 | 订阅事件总线，将 `broker_event_t` 转换为控制消息并广播到 4 个私有队列 |
 | `servo_task` | 15 | 每 10ms | 只保留最新目标值并自适应步进 |
 | `rgb_task` | 14 | 事件驱动 | 只保留最新颜色目标并立即更新 RGB |
-| `hcsr04_task` | 10 | 5Hz（200ms） | **core 1**，测量距离并通过 `event_broker` 发布 `EVENT_TYPE_HCSR04_DISTANCE` |
+| `hcsr04_task` | 4 | 5Hz（200ms） | **core 1**，ISR 捕获脉宽并通过 `event_broker` 发布距离 |
 | `audio_task` | 7 | 事件驱动 | 初始化 I2S TX，在距离小于 10cm 时播报警告语音 |
 | `lvgl_task` | 5 | LVGL 定时器驱动 | 订阅 `s_hcsr04_queue`，更新距离标签；EC11 按键切换表情图 |
 
@@ -388,7 +411,8 @@ hal_err_t net_mqtt_publish_heartbeat(void);
 - GC9A01 SPI 传输可能耗时数十毫秒，但舵机和 RGB 不受影响
 
 **LVGL 9 关键配置：**
-- `lv_tick_inc(10)` 必须在 `lvgl_task` 的每个循环周期调用，否则 `lv_timer_handler()` 的内部 timer 不会推进，导致屏幕永远不刷新
+- `lv_tick_set_cb()` 读取 `esp_timer_get_time()/1000`，tick 不受任务循环抖动影响
+- `lv_timer_handler()` 返回值决定休眠，但为保证输入响应，单次休眠最多 10ms
 - `hal_gc9a01_draw_bitmap()` 内部实现 BGR565 位交换 + 字节交换，`lvgl_flush_cb` 无需额外处理
 
 ### 6.3 数据流（广播-订阅模式）
@@ -404,12 +428,12 @@ EC11 旋转/按键 → hal_ec11.c: ec11_reader_task（2ms 轮询）/ SW ISR
                              xQueueOverwrite(s_lvgl_queue, &msg)
                              xQueueSend(s_audio_queue, &warning_req, 0)
 
-HC-SR04 测距 → hal_hcsr04.c: hcsr04_task（core 1，5Hz）
+HC-SR04 测距 → hal_hcsr04.c: GPIO 双边沿 ISR + semaphore → hcsr04_task（core 1，5Hz）
             → event_broker_publish(EVENT_TYPE_HCSR04_DISTANCE, dist_mm)
             → consumer_task: 缓存 latest_distance_cm_x10
             → lvgl_task: xQueueReceive(s_hcsr04_queue)
                         → lv_label_set_text(s_dist_label, ...)
-                        → lv_obj_invalidate(s_dist_label)
+                        → LVGL 自动标记并刷新 label
 
 私有队列分别消费：
   → servo_task（优先级 15）：只跟踪最新目标，按误差自适应步进
@@ -448,34 +472,26 @@ HC-SR04 测距 → hal_hcsr04.c: hcsr04_task（core 1，5Hz）
 ### 7.1 编译命令
 
 ```bash
-cd /home/mikurubeam/Desktop/espattack
-export IDF_PATH=/home/mikurubeam/.espressif/v6.0/esp-idf
-# 若 idf.py 环境正常
-idf.py build
-
-# 若 idf.py 环境异常，可直接使用已生成的 build 目录调用 ninja
-# cd build && ninja all
+cd embeddedDesktopRobot
+source "$IDF_PATH/export.sh"
+./flash.sh build
 ```
 
 ### 7.2 烧录与监控
 
 ```bash
-idf.py -p /dev/ttyACM0 flash monitor
+./flash.sh
+# 或指定串口
+ESP_PORT=/dev/cu.usbmodem1101 ./flash.sh
 ```
 
-> 串口常见为 `/dev/ttyACM0`（ESP32-S3 USB-Serial/JTAG）。
+> 脚本会检测 macOS/Linux 常见 USB 串口。
 > 若复位后停留在 `waiting for download`，请手动按板载 **RST** 按钮进入正常运行。
 
 ### 7.3 外部组件说明
 
-由于当前 ESP-IDF v6.0 未默认集成 `esp-mqtt` 组件，项目已通过 GitHub 拉取了官方库：
-
-```bash
-cd /home/mikurubeam/Desktop/espattack/components
-git clone --depth 1 https://github.com/espressif/esp-mqtt.git
-```
-
-CMake 会自动识别 `components/` 目录下的子目录并将其纳入构建。
+`main/idf_component.yml` 将 LVGL 固定到 9.2.2，由 ESP-IDF Component Manager
+下载并写入 `dependencies.lock`。仓库不再内置近 100MB 的 LVGL 源码副本。
 
 ---
 
@@ -573,14 +589,15 @@ float     hal_hcsr04_get_distance_cm(void);  // 阻塞式，返回 cm 或 -1
 #endif
 ```
 
-**Step 2**：在 `hal_hcsr04.c` 中实现驱动，仅依赖 `driver/gpio.h` 和 `rom/ets_sys.h`，不引用任何应用层变量。使用 busy-wait 精确定时，不要依赖 `esp_timer`（可能被 SPI 总线阻塞）。
+**Step 2**：在 `hal_hcsr04.c` 中实现驱动，不引用应用层变量。用 GPIO
+双边沿 ISR 捕获 Echo 脉宽，并通过二值信号量唤醒任务；ISR 内禁止阻塞、日志和分配内存。
 
-**Step 3**：`main/CMakeLists.txt` **无需修改**（已使用 `GLOB_RECURSE` 自动收集）。
+**Step 3**：`main/CMakeLists.txt` **无需修改**（会收集 `hal/*.c`）。
 
 **Step 4**：在 `main.c` 的 `app_main()` 中创建独立任务并绑定 **core 1**：
 ```c
 // app_main() 中
-xTaskCreatePinnedToCore(hcsr04_task, "hcsr04", 2048, NULL, 10, NULL, 1);
+xTaskCreatePinnedToCore(hcsr04_task, "hcsr04", 3072, NULL, 4, NULL, 1);
 
 static void hcsr04_task(void *arg)
 {
@@ -595,7 +612,7 @@ static void hcsr04_task(void *arg)
 }
 ```
 
-> **关键**：传感器任务必须放在 **core 1**，避免与 GC9A01 SPI 总线争抢导致任务饿死。
+> **关键**：传感器等待期间应让出 CPU；不要通过关闭看门狗掩盖忙等或饥饿问题。
 
 ### 9.2 添加新执行器的标准步骤
 
@@ -630,4 +647,5 @@ hal_err_t hal_motor_set_speed(int left, int right);  // -100 ~ 100
 | 2026-04-16 | v0.5 | GC9A01 驱动完全重写（Bodmer init sequence 逐条修正）；LVGL 9 方块旋转（`lv_refr_now()` workaround）；舵机增加角度平滑插值消除抖动；增加 HAL 硬件隔离原则文档。 |
 | 2026-04-16 | v0.6 | 广播-订阅架构重构：EC11 广播角度队列 → 4 个独立消费者任务（ec11_reader/servo/rgb/lvgl），彻底消除 SPI 阻塞导致的延迟和输入丢包问题。 |
 | 2026-04-17 | v0.7 | **事件总线 + 私有队列**：引入 `event_broker.c` 做本地事件路由；修复 EC11 GPIO 定义错误（5/6/7）；修复 `vTaskDelay(0)` 导致的 CPU 饿死；`hal_gc9a01_init()` 每次调用都执行硬复位+清屏；LVGL 方块设置旋转中心 pivot；**修复 `lv_tick_inc` 缺失导致方块不旋转**；**修复 RGB565 小端字节序导致颜色偏差**；GC9A01 颜色驱动（RGB565→BGR565 像素交换，MADCTL/INVERSION 宏可调）。 |
+| 2026-07-26 | v0.16 | 可靠性收敛：ISR+信号量测距、单调 LVGL tick、WDT/Octal PSRAM 恢复、SPI 固定 DMA 行缓冲、配置/资源自动生成、LVGL 组件管理依赖，以及腾讯云 MiniMax 安全网关。 |
 | 2026-05-08 | v0.12 | **HC-SR04 超声波测距**：新增 `hal_hcsr04.h/.c`，GPIO8=Trig/GPIO9=Echo，busy-wait 精确定时；`hcsr04_task` 运行于 **core 1**（避免 SPI 总线争抢导致任务饿死）；`EVENT_TYPE_HCSR04_DISTANCE` 通过 `event_broker` 广播；距离标签显示于 GC9A01 屏幕顶部中央（青色文字 + 黑色不透明背景），lvgl 每秒更新多次。 |

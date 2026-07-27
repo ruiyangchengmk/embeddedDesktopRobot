@@ -110,7 +110,7 @@ static void IRAM_ATTR ec11_sw_isr_handler(void *arg)
             (void)xQueueSendFromISR(s_event_queue, &msg, NULL);
         }
 
-        event_broker_broadcast(EVENT_TYPE_ENCODER_CLICK, msg.angle);
+        event_broker_publish_from_isr(EVENT_TYPE_ENCODER_CLICK, msg.angle);
     }
 }
 
@@ -135,17 +135,29 @@ hal_err_t hal_ec11_init(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&io_conf));
+    if (gpio_config(&io_conf) != ESP_OK) {
+        vQueueDelete(s_event_queue);
+        s_event_queue = NULL;
+        return HAL_ERR;
+    }
 
     // 按键使用中断
-    ESP_ERROR_CHECK(gpio_install_isr_service(0));
-    ESP_ERROR_CHECK(gpio_set_intr_type(EC11_SW_GPIO, GPIO_INTR_NEGEDGE));
-    ESP_ERROR_CHECK(gpio_isr_handler_add(EC11_SW_GPIO, ec11_sw_isr_handler, NULL));
+    esp_err_t err = gpio_install_isr_service(0);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        vQueueDelete(s_event_queue);
+        s_event_queue = NULL;
+        return HAL_ERR;
+    }
+    if (gpio_set_intr_type(EC11_SW_GPIO, GPIO_INTR_NEGEDGE) != ESP_OK ||
+        gpio_isr_handler_add(EC11_SW_GPIO, ec11_sw_isr_handler, NULL) != ESP_OK) {
+        vQueueDelete(s_event_queue);
+        s_event_queue = NULL;
+        return HAL_ERR;
+    }
 
     s_angle = CFG_ENCODER_INITIAL;
     s_step = CFG_ENCODER_STEP_SIZE;
     s_last_sw_time = 0;
-    s_initialized = true;
 
     // 启动轮询任务
     BaseType_t ok = xTaskCreatePinnedToCore(
@@ -159,11 +171,13 @@ hal_err_t hal_ec11_init(void)
     );
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "Failed to create ec11_reader_task");
+        gpio_isr_handler_remove(EC11_SW_GPIO);
         vQueueDelete(s_event_queue);
         s_event_queue = NULL;
         return HAL_ERR;
     }
 
+    s_initialized = true;
     ESP_LOGI(TAG, "EC11 initialized: CLK=GPIO%d DT=GPIO%d SW=GPIO%d step=%d",
              EC11_CLK_GPIO, EC11_DT_GPIO, EC11_SW_GPIO, s_step);
     return HAL_OK;
@@ -177,7 +191,6 @@ hal_err_t hal_ec11_deinit(void)
         s_reader_task_handle = NULL;
     }
     gpio_isr_handler_remove(EC11_SW_GPIO);
-    gpio_uninstall_isr_service();
     if (s_event_queue) {
         vQueueDelete(s_event_queue);
         s_event_queue = NULL;

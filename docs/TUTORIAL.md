@@ -7,6 +7,10 @@
 > - `servo_task` 采用”只保留最新目标 + 自适应步进”
 > - `GC9A01` 默认是 `images_display_2`，按下 EC11 会切换表情图
 > - `HC-SR04` 运行于 core 1，每 5Hz 测距并更新屏幕标签
+>
+> **2026-07-26 修订**：HC-SR04 已改为 GPIO ISR + 信号量（优先级 4），Echo
+> 必须先从 5V 降到 3.3V；LVGL tick 来自 `esp_timer` 回调；broker 主队列已删除。
+> 后文出现的 busy-wait、`lv_tick_inc(10)` 和 `event_broker_get_queue()` 仅代表历史实现。
 
 ---
 

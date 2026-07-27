@@ -1,5 +1,10 @@
 # 开发调试记录 — 根因分析手册
 
+> 当前状态（2026-07-26）：本文保留历史故障与当时方案。现版本已重新启用任务/
+> 中断看门狗；HC-SR04 不再 busy-wait；LVGL 通过 `lv_tick_set_cb()` 读取
+> `esp_timer`，不再在任务循环中固定调用 `lv_tick_inc(10)`。遇到冲突时以代码、
+> `README.md` 和 `docs/AGENTS.md` 为准。
+
 本文档记录项目所有历史问题的根本原因（Root Cause Analysis），供日后调试参考。
 
 ---
